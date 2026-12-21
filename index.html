@@ -8,13 +8,14 @@
   html, body { margin:0; height:100%; background:#000; color:#fff; font-family:-apple-system, Helvetica, Arial, sans-serif; overflow:hidden; }
   #stage { position:relative; width:100vw; height:100vh; height:100dvh; }
   video, canvas { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }
-  #topbar { position:absolute; top:0; left:0; right:0; z-index:5; display:flex; gap:8px; padding:calc(env(safe-area-inset-top) + 8px) 10px 8px; background:linear-gradient(#000a,#0000); }
+  #topbar { position:absolute; top:0; left:0; right:0; z-index:5; display:flex; flex-wrap:wrap; gap:8px; padding:calc(env(safe-area-inset-top) + 8px) 10px 8px; background:linear-gradient(#000a,#0000); }
   button { font-size:15px; padding:10px 14px; border:0; border-radius:10px; background:#2b7cff; color:#fff; }
   button.sec { background:#333; }
   #hud { position:absolute; left:0; right:0; bottom:0; z-index:5; padding:12px 14px calc(env(safe-area-inset-bottom) + 14px); background:linear-gradient(#0000,#000c); }
-  #reps { font-size:44px; font-weight:700; }
-  #angulos { font-size:15px; opacity:.85; margin:2px 0 8px; }
-  #avisos { font-size:20px; font-weight:600; min-height:28px; }
+  #pontos { font-size:clamp(48px, 12vw, 96px); font-weight:800; color:#4cd964; }
+  #reps { font-size:clamp(20px, 5vw, 36px); font-weight:700; }
+  #angulos { font-size:clamp(18px, 4.5vw, 30px); opacity:.85; margin:2px 0 8px; }
+  #avisos { font-size:clamp(30px, 8vw, 64px); font-weight:800; line-height:1.15; min-height:44px; }
   .ok { color:#4cd964; } .ruim { color:#ff5a4d; } .alerta { color:#ffcc00; }
   #inicio { position:absolute; inset:0; z-index:10; background:#000e; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px; text-align:center; padding:24px; }
   #inicio h1 { font-size:24px; margin:0; }
@@ -27,12 +28,14 @@
   <canvas id="canvas"></canvas>
   <div id="topbar">
     <button id="btnVisao" class="sec">Visão: lateral</button>
-    <button id="btnLado" class="sec">Lado: esquerdo</button>
+    <button id="btnLado" class="sec">Lado: auto</button>
     <button id="btnCam" class="sec">Virar câmera</button>
     <button id="btnZerar" class="sec">Zerar</button>
+    <button id="btnVoz" class="sec">Voz: ligada</button>
   </div>
   <div id="hud">
-    <div id="reps">0 reps</div>
+    <div id="pontos">0 pontos</div>
+    <div id="reps">0 reps · 0 corretas</div>
     <div id="angulos">—</div>
     <div id="avisos" class="ok">Posicione o corpo inteiro no quadro</div>
   </div>
@@ -51,12 +54,14 @@ const video = document.getElementById("video");
 const canvas = document.getElementById("canvas");
 const ctx = canvas.getContext("2d");
 const elReps = document.getElementById("reps");
+const elPontos = document.getElementById("pontos");
 const elAng = document.getElementById("angulos");
 const elAvisos = document.getElementById("avisos");
 const elStatus = document.getElementById("status");
 
 let visao = "lateral";      // "lateral" ou "frontal"
-let lado = "esquerdo";      // lado analisado na visão lateral
+let lado = "auto";          // "auto", "esquerdo" ou "direito"
+let ladoAuto = "esquerdo";  // lado escolhido automaticamente
 let facing = "environment"; // "environment" = câmera traseira, "user" = frontal
 let landmarker, stream, rodando = false;
 
@@ -66,13 +71,49 @@ const CFG = {
   subidaAcimaDe: 160,     // joelho acima disso = em pé
   profundidadeBoa: 100,   // ângulo do joelho no fundo pra contar como profundo
   trocoMaxInclinacao: 55, // tronco inclinado além disso (graus da vertical) = alerta
-  joelhoDentroRazao: 0.85 // razão joelhos/tornozelos abaixo disso = joelho entrando
+  joelhoDentroRazao: 0.85, // razão joelhos/tornozelos abaixo disso = joelho entrando
+  calcanharSubindo: 0.06, // calcanhar acima da ponta do pé, em proporção da perna
+  pontosPorRep: 10        // pontos de cada repetição correta
 };
 
 // Estado da contagem
 let fase = "em_pe";
 let minJoelhoNaRep = 180;
-let reps = 0;
+let reps = 0, corretas = 0, pontos = 0;
+let erroNaRep = null;   // motivo do erro na repetição atual
+let contErro = {};      // quantos quadros seguidos cada erro apareceu
+let resultadoRep = null, resultadoAte = 0;
+
+function marcarErro(motivo) {
+  // só conta como erro se aparecer em vários quadros, pra evitar falso alarme
+  contErro[motivo] = (contErro[motivo] || 0) + 1;
+  if (contErro[motivo] >= 4 && !erroNaRep) {
+    erroNaRep = motivo;
+    falar(DICAS[motivo]); // corrige na hora, durante a repetição
+  }
+}
+// Correções faladas para cada erro
+const DICAS = {
+  "tronco inclinado": "Peito pra cima, segure o tronco mais reto",
+  "joelhos entrando": "Empurre os joelhos pra fora, na linha dos pés",
+  "calcanhar subindo": "Calcanhar no chão, peso no meio do pé",
+  "faltou profundidade": "Desça mais, até a coxa ficar paralela ao chão"
+};
+let vozLigada = true, ultimaFala = "", ultimaFalaEm = 0;
+function falar(texto, forcar = false) {
+  if (!vozLigada || !("speechSynthesis" in window) || !texto) return;
+  const agora = performance.now();
+  if (!forcar && texto === ultimaFala && agora - ultimaFalaEm < 4000) return;
+  if (!forcar && speechSynthesis.speaking) return;
+  ultimaFala = texto; ultimaFalaEm = agora;
+  const u = new SpeechSynthesisUtterance(texto);
+  u.lang = "pt-BR"; u.rate = 1.05;
+  speechSynthesis.speak(u);
+}
+function atualizarPlacar() {
+  elPontos.textContent = `${pontos} pontos`;
+  elReps.textContent = `${reps} reps · ${corretas} corretas`;
+}
 let suave = {};
 
 function ema(chave, valor, a = 0.35) {
@@ -120,9 +161,18 @@ function analisar(lm) {
   const avisos = [];
   let texto = "";
 
-  const L = { ombro: lm[11], quadril: lm[23], joelho: lm[25], tornozelo: lm[27] };
-  const R = { ombro: lm[12], quadril: lm[24], joelho: lm[26], tornozelo: lm[28] };
-  const S = (lado === "esquerdo") ? L : R;
+  const L = { ombro: lm[11], quadril: lm[23], joelho: lm[25], tornozelo: lm[27], calcanhar: lm[29], ponta: lm[31] };
+  const R = { ombro: lm[12], quadril: lm[24], joelho: lm[26], tornozelo: lm[28], calcanhar: lm[30], ponta: lm[32] };
+  let ladoUsado = lado;
+  if (lado === "auto") {
+    // O lado virado pra câmera aparece com mais nitidez (visibilidade maior)
+    const vis = s => [s.ombro, s.quadril, s.joelho, s.tornozelo].reduce((t, p) => t + (p?.visibility ?? 0), 0);
+    const vL = vis(L), vR = vis(R);
+    if (ladoAuto === "esquerdo" && vR > vL + 0.4) ladoAuto = "direito";
+    else if (ladoAuto === "direito" && vL > vR + 0.4) ladoAuto = "esquerdo";
+    ladoUsado = ladoAuto;
+  }
+  const S = (ladoUsado === "esquerdo") ? L : R;
 
   if (!visivel(S.ombro, S.quadril, S.joelho, S.tornozelo)) {
     return { avisos: [["Corpo inteiro no quadro, por favor", "alerta"]], texto: "—" };
@@ -130,22 +180,43 @@ function analisar(lm) {
 
   const joelhoAng = ema("joelho", angulo(S.quadril, S.joelho, S.tornozelo));
   const tronco = ema("tronco", inclinacaoTronco(S.ombro, S.quadril));
-  texto = `Joelho ${Math.round(joelhoAng)}°  ·  Tronco ${Math.round(tronco)}°`;
+  texto = `Joelho ${Math.round(joelhoAng)}°  ·  Tronco ${Math.round(tronco)}°  ·  Lado ${ladoUsado}`;
 
   // Contagem de repetições
   if (fase === "em_pe" && joelhoAng < CFG.descidaAbaixoDe) {
-    fase = "embaixo"; minJoelhoNaRep = joelhoAng;
+    fase = "embaixo"; minJoelhoNaRep = joelhoAng; erroNaRep = null; contErro = {};
   } else if (fase === "embaixo") {
     minJoelhoNaRep = Math.min(minJoelhoNaRep, joelhoAng);
     if (joelhoAng > CFG.subidaAcimaDe) {
       fase = "em_pe"; reps++;
-      elReps.textContent = `${reps} reps`;
+      if (!erroNaRep && minJoelhoNaRep > CFG.profundidadeBoa) erroNaRep = "faltou profundidade";
+      if (!erroNaRep) {
+        corretas++; pontos += CFG.pontosPorRep;
+        resultadoRep = [`Correta! +${CFG.pontosPorRep}`, "ok"];
+        falar(`Boa! Mais ${CFG.pontosPorRep}`);
+      } else {
+        resultadoRep = [`Não pontuou: ${DICAS[erroNaRep]}`, "ruim"];
+        if (erroNaRep === "faltou profundidade") falar(DICAS[erroNaRep]);
+      }
+      resultadoAte = performance.now() + 1500;
+      atualizarPlacar();
     }
   }
 
   // Avisos só durante a descida/fundo
   if (fase === "embaixo") {
-    if (tronco > CFG.trocoMaxInclinacao) avisos.push(["Tronco inclinando demais, peito pra cima", "ruim"]);
+    if (tronco > CFG.trocoMaxInclinacao) {
+      avisos.push(["Tronco inclinando demais, peito pra cima", "ruim"]);
+      marcarErro("tronco inclinado");
+    }
+    if (visao === "lateral" && visivel(S.calcanhar, S.ponta)) {
+      const perna = Math.hypot(S.quadril.x - S.tornozelo.x, S.quadril.y - S.tornozelo.y) || 1;
+      const subida = ema("calcanhar", (S.ponta.y - S.calcanhar.y) / perna);
+      if (subida > CFG.calcanharSubindo) {
+        avisos.push(["Calcanhar no chão, peso no meio do pé", "ruim"]);
+        marcarErro("calcanhar subindo");
+      }
+    }
     if (joelhoAng > CFG.profundidadeBoa) avisos.push(["Desça um pouco mais", "alerta"]);
   }
 
@@ -157,6 +228,7 @@ function analisar(lm) {
     texto += `  ·  Joelhos/pés ${razao.toFixed(2)}`;
     if (fase === "embaixo" && razao < CFG.joelhoDentroRazao) {
       avisos.push(["Joelhos entrando, empurre pra fora", "ruim"]);
+      marcarErro("joelhos entrando");
     }
   }
 
@@ -177,8 +249,10 @@ function loop() {
       du.drawConnectors(lm, PoseLandmarker.POSE_CONNECTIONS, { color: "#00e5ff", lineWidth: 4 });
       du.drawLandmarks(lm, { color: "#ffffff", fillColor: "#ff2d55", radius: 4 });
       const { avisos, texto } = analisar(lm);
+      if (performance.now() < resultadoAte) avisos.unshift(resultadoRep); // mostra se a última repetição pontuou
       elAng.textContent = texto;
-      elAvisos.textContent = avisos.map(a => a[0]).join("  ·  ");
+      avisos.sort((a, b) => (b[1] === "ruim") - (a[1] === "ruim")); // erro primeiro
+      elAvisos.textContent = avisos[0][0]; // um aviso por vez, letra grande
       elAvisos.className = avisos[0][1];
     } else {
       elAvisos.textContent = "Não estou te vendo, entre no quadro";
@@ -190,6 +264,7 @@ function loop() {
 
 document.getElementById("btnIniciar").onclick = async () => {
   try {
+    falar("Vamos começar", true); // no iPhone a voz precisa ser liberada pelo toque
     if (!landmarker) await iniciarModelo();
     elStatus.textContent = "Abrindo a câmera...";
     await abrirCamera();
@@ -205,15 +280,20 @@ document.getElementById("btnVisao").onclick = (e) => {
   e.target.textContent = "Visão: " + visao;
 };
 document.getElementById("btnLado").onclick = (e) => {
-  lado = lado === "esquerdo" ? "direito" : "esquerdo";
+  lado = { auto: "esquerdo", esquerdo: "direito", direito: "auto" }[lado];
   e.target.textContent = "Lado: " + lado;
 };
 document.getElementById("btnCam").onclick = async () => {
   facing = facing === "environment" ? "user" : "environment";
   await abrirCamera();
 };
+document.getElementById("btnVoz").onclick = (e) => {
+  vozLigada = !vozLigada;
+  e.target.textContent = "Voz: " + (vozLigada ? "ligada" : "desligada");
+  if (!vozLigada && "speechSynthesis" in window) speechSynthesis.cancel();
+};
 document.getElementById("btnZerar").onclick = () => {
-  reps = 0; fase = "em_pe"; elReps.textContent = "0 reps";
+  reps = 0; corretas = 0; pontos = 0; fase = "em_pe"; atualizarPlacar();
 };
 </script>
 </body>
