@@ -20,6 +20,13 @@
   #inicio { position:absolute; inset:0; z-index:10; background:#000e; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px; text-align:center; padding:24px; }
   #inicio h1 { font-size:24px; margin:0; }
   #inicio p { opacity:.8; max-width:420px; margin:0; }
+  #painelAjustes { position:absolute; inset:0; z-index:20; background:#000e; display:none; flex-direction:column; padding:calc(env(safe-area-inset-top) + 16px) 16px calc(env(safe-area-inset-bottom) + 16px); overflow-y:auto; }
+  #painelAjustes h2 { margin:0 0 14px; font-size:24px; }
+  .ajuste { display:flex; flex-direction:column; gap:6px; margin-bottom:18px; font-size:17px; }
+  .ajuste input { width:100%; }
+  .chk { display:flex; align-items:center; gap:10px; font-size:17px; margin-bottom:12px; }
+  .chk input { width:24px; height:24px; }
+  .linhaBotoes { display:flex; gap:10px; margin-top:10px; }
 </style>
 </head>
 <body>
@@ -32,12 +39,21 @@
     <button id="btnCam" class="sec">Virar câmera</button>
     <button id="btnZerar" class="sec">Zerar</button>
     <button id="btnVoz" class="sec">Voz: ligada</button>
+    <button id="btnAjustes" class="sec">Ajustes</button>
   </div>
   <div id="hud">
     <div id="pontos">0 pontos</div>
     <div id="reps">0 reps · 0 corretas</div>
     <div id="angulos">—</div>
     <div id="avisos" class="ok">Posicione o corpo inteiro no quadro</div>
+  </div>
+  <div id="painelAjustes">
+    <h2>Ajustes</h2>
+    <div id="listaAjustes"></div>
+    <div class="linhaBotoes">
+      <button id="btnFecharAjustes">Fechar</button>
+      <button id="btnPadrao" class="sec">Voltar ao padrão</button>
+    </div>
   </div>
   <div id="inicio">
     <h1>Analisador de Agachamento</h1>
@@ -70,11 +86,55 @@ const CFG = {
   descidaAbaixoDe: 110,   // joelho abaixo disso = em baixo
   subidaAcimaDe: 160,     // joelho acima disso = em pé
   profundidadeBoa: 100,   // ângulo do joelho no fundo pra contar como profundo
-  trocoMaxInclinacao: 55, // tronco inclinado além disso (graus da vertical) = alerta
+  trocoMaxInclinacao: 60, // tronco inclinado além disso (graus da vertical) = alerta
   joelhoDentroRazao: 0.85, // razão joelhos/tornozelos abaixo disso = joelho entrando
-  calcanharSubindo: 0.06, // calcanhar acima da ponta do pé, em proporção da perna
+  calcanharSubindo: 0.08, // quanto o calcanhar sobe em relação à posição em pé (proporção da perna)
   pontosPorRep: 10        // pontos de cada repetição correta
 };
+
+// Ajustes pelo próprio app, salvos neste aparelho
+const AJUSTES = [
+  { chave: "trocoMaxInclinacao", nome: "Inclinação máxima do tronco", min: 35, max: 80, passo: 1, un: "°" },
+  { chave: "profundidadeBoa", nome: "Profundidade: ângulo do joelho no fundo até", min: 70, max: 130, passo: 1, un: "°" },
+  { chave: "joelhoDentroRazao", nome: "Joelho entrando (menor = mais tolerante)", min: 0.5, max: 1.0, passo: 0.01, un: "" },
+  { chave: "calcanharSubindo", nome: "Calcanhar: quanto pode subir (maior = mais tolerante)", min: 0.02, max: 0.25, passo: 0.01, un: "" },
+  { chave: "pontosPorRep", nome: "Pontos por repetição correta", min: 1, max: 50, passo: 1, un: "" }
+];
+const CHECAGENS = { tronco: true, joelho: true, calcanhar: true, profundidade: true };
+const PADRAO = { ...CFG };
+try {
+  const salvo = JSON.parse(localStorage.getItem("ajustesAgachamento") || "null");
+  if (salvo) { Object.assign(CFG, salvo.cfg || {}); Object.assign(CHECAGENS, salvo.checagens || {}); }
+} catch (e) {}
+function salvarAjustes() {
+  try { localStorage.setItem("ajustesAgachamento", JSON.stringify({ cfg: CFG, checagens: CHECAGENS })); } catch (e) {}
+}
+function montarAjustes() {
+  const box = document.getElementById("listaAjustes");
+  box.innerHTML = "";
+  for (const a of AJUSTES) {
+    const linha = document.createElement("label");
+    linha.className = "ajuste";
+    const valor = () => (a.passo < 1 ? CFG[a.chave].toFixed(2) : CFG[a.chave]) + a.un;
+    linha.innerHTML = `<span>${a.nome}: <b>${valor()}</b></span>`;
+    const r = document.createElement("input");
+    r.type = "range"; r.min = a.min; r.max = a.max; r.step = a.passo; r.value = CFG[a.chave];
+    r.oninput = () => { CFG[a.chave] = Number(r.value); linha.querySelector("b").textContent = valor(); salvarAjustes(); };
+    linha.appendChild(r);
+    box.appendChild(linha);
+  }
+  const nomes = { tronco: "Checar tronco", joelho: "Checar joelho entrando", calcanhar: "Checar calcanhar", profundidade: "Checar profundidade" };
+  for (const k in CHECAGENS) {
+    const linha = document.createElement("label");
+    linha.className = "chk";
+    const c = document.createElement("input");
+    c.type = "checkbox"; c.checked = CHECAGENS[k];
+    c.onchange = () => { CHECAGENS[k] = c.checked; salvarAjustes(); };
+    linha.appendChild(c);
+    linha.append(nomes[k]);
+    box.appendChild(linha);
+  }
+}
 
 // Estado da contagem
 let fase = "em_pe";
@@ -87,7 +147,7 @@ let resultadoRep = null, resultadoAte = 0;
 function marcarErro(motivo) {
   // só conta como erro se aparecer em vários quadros, pra evitar falso alarme
   contErro[motivo] = (contErro[motivo] || 0) + 1;
-  if (contErro[motivo] >= 4 && !erroNaRep) {
+  if (contErro[motivo] >= 6 && !erroNaRep) {
     erroNaRep = motivo;
     falar(DICAS[motivo]); // corrige na hora, durante a repetição
   }
@@ -157,7 +217,9 @@ async function abrirCamera() {
   video.style.transform = canvas.style.transform = (facing === "user") ? "scaleX(-1)" : "none";
 }
 
-function analisar(lm) {
+function analisar(lmOrig) {
+  // converte os pontos pra pixels, senão a tela em pé distorce os ângulos
+  const lm = lmOrig.map(p => ({ ...p, x: p.x * canvas.width, y: p.y * canvas.height }));
   const avisos = [];
   let texto = "";
 
@@ -182,6 +244,16 @@ function analisar(lm) {
   const tronco = ema("tronco", inclinacaoTronco(S.ombro, S.quadril));
   texto = `Joelho ${Math.round(joelhoAng)}°  ·  Tronco ${Math.round(tronco)}°  ·  Lado ${ladoUsado}`;
 
+  // Referência do calcanhar medida em pé, pra comparar durante o agachamento
+  let relCalc = null;
+  if (visivel(S.calcanhar, S.ponta)) {
+    // comprimento da perna = coxa + canela, que não muda quando a pessoa agacha
+    const perna = (Math.hypot(S.quadril.x - S.joelho.x, S.quadril.y - S.joelho.y) +
+                   Math.hypot(S.joelho.x - S.tornozelo.x, S.joelho.y - S.tornozelo.y)) || 1;
+    relCalc = (S.ponta.y - S.calcanhar.y) / perna;
+    if (fase === "em_pe" && joelhoAng > CFG.subidaAcimaDe) ema("baseCalc", relCalc, 0.05);
+  }
+
   // Contagem de repetições
   if (fase === "em_pe" && joelhoAng < CFG.descidaAbaixoDe) {
     fase = "embaixo"; minJoelhoNaRep = joelhoAng; erroNaRep = null; contErro = {};
@@ -189,7 +261,7 @@ function analisar(lm) {
     minJoelhoNaRep = Math.min(minJoelhoNaRep, joelhoAng);
     if (joelhoAng > CFG.subidaAcimaDe) {
       fase = "em_pe"; reps++;
-      if (!erroNaRep && minJoelhoNaRep > CFG.profundidadeBoa) erroNaRep = "faltou profundidade";
+      if (!erroNaRep && CHECAGENS.profundidade && minJoelhoNaRep > CFG.profundidadeBoa) erroNaRep = "faltou profundidade";
       if (!erroNaRep) {
         corretas++; pontos += CFG.pontosPorRep;
         resultadoRep = [`Correta! +${CFG.pontosPorRep}`, "ok"];
@@ -205,19 +277,19 @@ function analisar(lm) {
 
   // Avisos só durante a descida/fundo
   if (fase === "embaixo") {
-    if (tronco > CFG.trocoMaxInclinacao) {
+    if (CHECAGENS.tronco && tronco > CFG.trocoMaxInclinacao) {
       avisos.push(["Tronco inclinando demais, peito pra cima", "ruim"]);
       marcarErro("tronco inclinado");
     }
-    if (visao === "lateral" && visivel(S.calcanhar, S.ponta)) {
-      const perna = Math.hypot(S.quadril.x - S.tornozelo.x, S.quadril.y - S.tornozelo.y) || 1;
-      const subida = ema("calcanhar", (S.ponta.y - S.calcanhar.y) / perna);
+    if (CHECAGENS.calcanhar && visao === "lateral" && relCalc !== null && suave.baseCalc !== undefined) {
+      // compara com o calcanhar medido em pé
+      const subida = ema("calcanhar", relCalc) - suave.baseCalc;
       if (subida > CFG.calcanharSubindo) {
         avisos.push(["Calcanhar no chão, peso no meio do pé", "ruim"]);
         marcarErro("calcanhar subindo");
       }
     }
-    if (joelhoAng > CFG.profundidadeBoa) avisos.push(["Desça um pouco mais", "alerta"]);
+    if (CHECAGENS.profundidade && joelhoAng > CFG.profundidadeBoa) avisos.push(["Desça um pouco mais", "alerta"]);
   }
 
   // Joelho entrando (visão frontal)
@@ -226,7 +298,7 @@ function analisar(lm) {
     const larguraTornozelos = Math.abs(L.tornozelo.x - R.tornozelo.x);
     const razao = ema("razao", larguraJoelhos / (larguraTornozelos || 1));
     texto += `  ·  Joelhos/pés ${razao.toFixed(2)}`;
-    if (fase === "embaixo" && razao < CFG.joelhoDentroRazao) {
+    if (CHECAGENS.joelho && fase === "embaixo" && razao < CFG.joelhoDentroRazao) {
       avisos.push(["Joelhos entrando, empurre pra fora", "ruim"]);
       marcarErro("joelhos entrando");
     }
@@ -286,6 +358,14 @@ document.getElementById("btnLado").onclick = (e) => {
 document.getElementById("btnCam").onclick = async () => {
   facing = facing === "environment" ? "user" : "environment";
   await abrirCamera();
+};
+const painel = document.getElementById("painelAjustes");
+document.getElementById("btnAjustes").onclick = () => { montarAjustes(); painel.style.display = "flex"; };
+document.getElementById("btnFecharAjustes").onclick = () => { painel.style.display = "none"; };
+document.getElementById("btnPadrao").onclick = () => {
+  Object.assign(CFG, PADRAO);
+  for (const k in CHECAGENS) CHECAGENS[k] = true;
+  salvarAjustes(); montarAjustes();
 };
 document.getElementById("btnVoz").onclick = (e) => {
   vozLigada = !vozLigada;
