@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Analisador de Agachamento</title>
+<style>
+  html, body { margin:0; height:100%; background:#000; color:#fff; font-family:-apple-system, Helvetica, Arial, sans-serif; overflow:hidden; }
+  #stage { position:relative; width:100vw; height:100vh; height:100dvh; }
+  video, canvas { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }
+  #topbar { position:absolute; top:0; left:0; right:0; z-index:5; display:flex; gap:8px; padding:calc(env(safe-area-inset-top) + 8px) 10px 8px; background:linear-gradient(#000a,#0000); }
+  button { font-size:15px; padding:10px 14px; border:0; border-radius:10px; background:#2b7cff; color:#fff; }
+  button.sec { background:#333; }
+  #hud { position:absolute; left:0; right:0; bottom:0; z-index:5; padding:12px 14px calc(env(safe-area-inset-bottom) + 14px); background:linear-gradient(#0000,#000c); }
+  #reps { font-size:44px; font-weight:700; }
+  #angulos { font-size:15px; opacity:.85; margin:2px 0 8px; }
+  #avisos { font-size:20px; font-weight:600; min-height:28px; }
+  .ok { color:#4cd964; } .ruim { color:#ff5a4d; } .alerta { color:#ffcc00; }
+  #inicio { position:absolute; inset:0; z-index:10; background:#000e; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px; text-align:center; padding:24px; }
+  #inicio h1 { font-size:24px; margin:0; }
+  #inicio p { opacity:.8; max-width:420px; margin:0; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="video" playsinline muted></video>
+  <canvas id="canvas"></canvas>
+  <div id="topbar">
+    <button id="btnVisao" class="sec">Visão: lateral</button>
+    <button id="btnLado" class="sec">Lado: esquerdo</button>
+    <button id="btnCam" class="sec">Virar câmera</button>
+    <button id="btnZerar" class="sec">Zerar</button>
+  </div>
+  <div id="hud">
+    <div id="reps">0 reps</div>
+    <div id="angulos">—</div>
+    <div id="avisos" class="ok">Posicione o corpo inteiro no quadro</div>
+  </div>
+  <div id="inicio">
+    <h1>Analisador de Agachamento</h1>
+    <p>Apoie o celular na vertical, a 2 a 3 metros, com o corpo inteiro visível. Toque em começar e permita o acesso à câmera.</p>
+    <button id="btnIniciar">Começar</button>
+    <p id="status"></p>
+  </div>
+</div>
+
+<script type="module">
+import { PoseLandmarker, FilesetResolver, DrawingUtils } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const video = document.getElementById("video");
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
+const elReps = document.getElementById("reps");
+const elAng = document.getElementById("angulos");
+const elAvisos = document.getElementById("avisos");
+const elStatus = document.getElementById("status");
+
+let visao = "lateral";      // "lateral" ou "frontal"
+let lado = "esquerdo";      // lado analisado na visão lateral
+let facing = "environment"; // "environment" = câmera traseira, "user" = frontal
+let landmarker, stream, rodando = false;
+
+// Ajustes: mexa aqui nos testes
+const CFG = {
+  descidaAbaixoDe: 110,   // joelho abaixo disso = em baixo
+  subidaAcimaDe: 160,     // joelho acima disso = em pé
+  profundidadeBoa: 100,   // ângulo do joelho no fundo pra contar como profundo
+  trocoMaxInclinacao: 55, // tronco inclinado além disso (graus da vertical) = alerta
+  joelhoDentroRazao: 0.85 // razão joelhos/tornozelos abaixo disso = joelho entrando
+};
+
+// Estado da contagem
+let fase = "em_pe";
+let minJoelhoNaRep = 180;
+let reps = 0;
+let suave = {};
+
+function ema(chave, valor, a = 0.35) {
+  suave[chave] = suave[chave] === undefined ? valor : suave[chave] + a * (valor - suave[chave]);
+  return suave[chave];
+}
+function angulo(a, b, c) { // ângulo em b, em graus
+  const v1 = [a.x - b.x, a.y - b.y], v2 = [c.x - b.x, c.y - b.y];
+  const dot = v1[0]*v2[0] + v1[1]*v2[1];
+  const n = Math.hypot(...v1) * Math.hypot(...v2);
+  return Math.acos(Math.min(1, Math.max(-1, dot / (n || 1)))) * 180 / Math.PI;
+}
+function inclinacaoTronco(ombro, quadril) { // graus em relação à vertical
+  return Math.abs(Math.atan2(ombro.x - quadril.x, quadril.y - ombro.y)) * 180 / Math.PI;
+}
+function visivel(...pts) { return pts.every(p => p && (p.visibility ?? 1) > 0.5); }
+
+async function iniciarModelo() {
+  elStatus.textContent = "Carregando o modelo de pose...";
+  const fileset = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  landmarker = await PoseLandmarker.createFromOptions(fileset, {
+    baseOptions: {
+      modelAssetPath: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
+      delegate: "GPU"
+    },
+    runningMode: "VIDEO",
+    numPoses: 1
+  });
+}
+
+async function abrirCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } },
+    audio: false
+  });
+  video.srcObject = stream;
+  await video.play();
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  video.style.transform = canvas.style.transform = (facing === "user") ? "scaleX(-1)" : "none";
+}
+
+function analisar(lm) {
+  const avisos = [];
+  let texto = "";
+
+  const L = { ombro: lm[11], quadril: lm[23], joelho: lm[25], tornozelo: lm[27] };
+  const R = { ombro: lm[12], quadril: lm[24], joelho: lm[26], tornozelo: lm[28] };
+  const S = (lado === "esquerdo") ? L : R;
+
+  if (!visivel(S.ombro, S.quadril, S.joelho, S.tornozelo)) {
+    return { avisos: [["Corpo inteiro no quadro, por favor", "alerta"]], texto: "—" };
+  }
+
+  const joelhoAng = ema("joelho", angulo(S.quadril, S.joelho, S.tornozelo));
+  const tronco = ema("tronco", inclinacaoTronco(S.ombro, S.quadril));
+  texto = `Joelho ${Math.round(joelhoAng)}°  ·  Tronco ${Math.round(tronco)}°`;
+
+  // Contagem de repetições
+  if (fase === "em_pe" && joelhoAng < CFG.descidaAbaixoDe) {
+    fase = "embaixo"; minJoelhoNaRep = joelhoAng;
+  } else if (fase === "embaixo") {
+    minJoelhoNaRep = Math.min(minJoelhoNaRep, joelhoAng);
+    if (joelhoAng > CFG.subidaAcimaDe) {
+      fase = "em_pe"; reps++;
+      elReps.textContent = `${reps} reps`;
+    }
+  }
+
+  // Avisos só durante a descida/fundo
+  if (fase === "embaixo") {
+    if (tronco > CFG.trocoMaxInclinacao) avisos.push(["Tronco inclinando demais, peito pra cima", "ruim"]);
+    if (joelhoAng > CFG.profundidadeBoa) avisos.push(["Desça um pouco mais", "alerta"]);
+  }
+
+  // Joelho entrando (visão frontal)
+  if (visao === "frontal" && visivel(L.joelho, R.joelho, L.tornozelo, R.tornozelo)) {
+    const larguraJoelhos = Math.abs(L.joelho.x - R.joelho.x);
+    const larguraTornozelos = Math.abs(L.tornozelo.x - R.tornozelo.x);
+    const razao = ema("razao", larguraJoelhos / (larguraTornozelos || 1));
+    texto += `  ·  Joelhos/pés ${razao.toFixed(2)}`;
+    if (fase === "embaixo" && razao < CFG.joelhoDentroRazao) {
+      avisos.push(["Joelhos entrando, empurre pra fora", "ruim"]);
+    }
+  }
+
+  if (avisos.length === 0) {
+    avisos.push([fase === "embaixo" ? "Boa execução, suba firme" : "Pronto, pode agachar", "ok"]);
+  }
+  return { avisos, texto };
+}
+
+function loop() {
+  if (!rodando) return;
+  if (video.readyState >= 2) {
+    const res = landmarker.detectForVideo(video, performance.now());
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (res.landmarks && res.landmarks.length) {
+      const lm = res.landmarks[0];
+      const du = new DrawingUtils(ctx);
+      du.drawConnectors(lm, PoseLandmarker.POSE_CONNECTIONS, { color: "#00e5ff", lineWidth: 4 });
+      du.drawLandmarks(lm, { color: "#ffffff", fillColor: "#ff2d55", radius: 4 });
+      const { avisos, texto } = analisar(lm);
+      elAng.textContent = texto;
+      elAvisos.textContent = avisos.map(a => a[0]).join("  ·  ");
+      elAvisos.className = avisos[0][1];
+    } else {
+      elAvisos.textContent = "Não estou te vendo, entre no quadro";
+      elAvisos.className = "alerta";
+    }
+  }
+  requestAnimationFrame(loop);
+}
+
+document.getElementById("btnIniciar").onclick = async () => {
+  try {
+    if (!landmarker) await iniciarModelo();
+    elStatus.textContent = "Abrindo a câmera...";
+    await abrirCamera();
+    document.getElementById("inicio").style.display = "none";
+    rodando = true;
+    loop();
+  } catch (e) {
+    elStatus.textContent = "Erro: " + e.message + ". A página precisa estar em https e a câmera precisa estar permitida.";
+  }
+};
+document.getElementById("btnVisao").onclick = (e) => {
+  visao = visao === "lateral" ? "frontal" : "lateral";
+  e.target.textContent = "Visão: " + visao;
+};
+document.getElementById("btnLado").onclick = (e) => {
+  lado = lado === "esquerdo" ? "direito" : "esquerdo";
+  e.target.textContent = "Lado: " + lado;
+};
+document.getElementById("btnCam").onclick = async () => {
+  facing = facing === "environment" ? "user" : "environment";
+  await abrirCamera();
+};
+document.getElementById("btnZerar").onclick = () => {
+  reps = 0; fase = "em_pe"; elReps.textContent = "0 reps";
+};
+</script>
+</body>
+</html>
